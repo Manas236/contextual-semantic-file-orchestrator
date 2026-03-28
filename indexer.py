@@ -1,82 +1,71 @@
 import os
-import time
-import hashlib
-from typing import List, Dict
-from pathlib import Path
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
-from sentence_transformers import SentenceTransformer
 import chromadb
-from chromadb.utils import embedding_functions
+from sentence_transformers import SentenceTransformer
+from typing import List, Dict, Any
+from pathlib import Path
 
 class FileIndexer:
-    def __init__(self, persist_directory: str = "./.context_db", collection_name: str = "code_index"):
-        self.client = chromadb.PersistentClient(path=persist_directory)
-        self.model = SentenceTransformer('all-MiniLM-L6-v2')
-        self.collection = self.client.get_or_create_collection(
-            name=collection_name,
-            embedding_function=self._get_embedding
-        )
+    def __init__(self, db_path: str = "./vectordb", model_name: str = 'all-MiniLM-L6-v2'):
+        self.client = chromadb.PersistentClient(path=db_path)
+        self.collection = self.client.get_or_create_collection(name="codebase_context")
+        self.model = SentenceTransformer(model_name)
 
-    def _get_embedding(self, input: List[str]) -> List[List[float]]:
-        return self.model.encode(input).tolist()
+    def _get_files(self, directory: str, ignore_patterns: List[str] = None) -> List[Path]:
+        ignore_patterns = ignore_patterns or ['.git', '__pycache__', 'node_modules', '.venv', 'venv']
+        file_list = []
+        for root, dirs, files in os.walk(directory):
+            dirs[:] = [d for d in dirs if d not in ignore_patterns]
+            for file in files:
+                if not any(file.endswith(ext) for ext in ['.py', '.js', '.ts', '.md', '.go', '.rs']):
+                    continue
+                file_list.append(Path(root) / file)
+        return file_list
 
-    def _get_file_hash(self, file_path: str) -> str:
-        with open(file_path, "rb") as f:
-            return hashlib.md5(f.read()).hexdigest()
+    def index_directory(self, directory: str):
+        files = self._get_files(directory)
+        documents = []
+        metadatas = []
+        ids = []
 
-    def index_file(self, file_path: str):
-        path = Path(file_path)
-        if not path.is_file() or path.suffix in ['.pyc', '.git', '.DS_Store']:
-            return
+        for file_path in files:
+            try:
+                content = file_path.read_text(encoding='utf-8', errors='ignore')
+                if not content.strip():
+                    continue
+                # Chunking could be implemented here for large files
+                documents.append(content[:10000]) 
+                metadatas.append({"path": str(file_path), "filename": file_path.name})
+                ids.append(str(file_path.absolute()))
+            except Exception as e:
+                print(f"Skipping {file_path}: {e}")
 
-        try:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read()
-            
-            file_id = str(path.absolute())
+        if documents:
+            embeddings = self.model.encode(documents).tolist()
             self.collection.upsert(
-                documents=[content],
-                metadatas=[{"source": file_id, "hash": self._get_file_hash(file_path)}],
-                ids=[file_id]
+                documents=documents,
+                metadatas=metadatas,
+                embeddings=embeddings,
+                ids=ids
             )
-        except Exception as e:
-            print(f"Error indexing {file_path}: {e}")
 
-    def remove_file(self, file_path: str):
-        self.collection.delete(ids=[str(Path(file_path).absolute())])
+    def query(self, prompt: str, n_results: int = 5) -> List[Dict[str, Any]]:
+        query_embedding = self.model.encode([prompt]).tolist()
+        results = self.collection.query(
+            query_embeddings=query_embedding,
+            n_results=n_results
+        )
+        
+        formatted_results = []
+        if not results['ids'] or not results['ids'][0]:
+            return formatted_results
 
-    def search(self, query: str, n_results: int = 5) -> List[Dict]:
-        results = self.collection.query(query_texts=[query], n_results=n_results)
-        return [
-            {"source": meta["source"], "content": doc}
-            for doc, meta in zip(results["documents"][0], results["metadatas"][0])
-        ]
+        for i in range(len(results['ids'][0])):
+            formatted_results.append({
+                "id": results['ids'][0][i],
+                "metadata": results['metadatas'][0][i] if results['metadatas'] else {},
+                "document": (results['documents'][0][i] or "")[:200] + "..."
+            })
+        return formatted_results
 
-class IndexChangeHandler(FileSystemEventHandler):
-    def __init__(self, indexer: FileIndexer):
-        self.indexer = indexer
-
-    def on_modified(self, event):
-        if not event.is_directory:
-            self.indexer.index_file(event.src_path)
-
-    def on_created(self, event):
-        if not event.is_directory:
-            self.indexer.index_file(event.src_path)
-
-    def on_deleted(self, event):
-        if not event.is_directory:
-            self.indexer.remove_file(event.src_path)
-
-def initialize_watcher(path: str, indexer: FileIndexer):
-    observer = Observer()
-    handler = IndexChangeHandler(indexer)
-    observer.schedule(handler, path, recursive=True)
-    observer.start()
-    return observer
-
-def full_reindex(root_dir: str, indexer: FileIndexer):
-    for root, _, files in os.walk(root_dir):
-        for file in files:
-            indexer.index_file(os.path.join(root, file))
+if __name__ == "__main__":
+    indexer = FileIndexer()
